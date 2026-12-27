@@ -3,15 +3,21 @@
 pub mod frame;
 
 mod message;
+mod receive_memory;
 
-pub use self::{frame::CloseFrame, message::Message};
+pub use self::{
+    frame::CloseFrame,
+    message::Message,
+    receive_memory::{ReceiveAllocation, ReceiveAllocations, ReceiveBudget, ReceivedMessage},
+};
 
 use self::{
     frame::{
         coding::{CloseCode, Control as OpCtl, Data as OpData, OpCode},
-        Frame, FrameCodec,
+        Frame, FrameCodec, FrameHeader,
     },
-    message::{IncompleteMessage, IncompleteMessageType},
+    message::{checked_message_size, IncompleteMessage, IncompleteMessageType},
+    receive_memory::ReceivedFrame,
 };
 use crate::error::{Error, ProtocolError, Result};
 use log::*;
@@ -304,6 +310,9 @@ pub struct WebSocketContext {
     role: Role,
     /// encoder/decoder of frame.
     frame: FrameCodec,
+    /// Application-budgeted reads have their own payload buffer and do not read ahead.
+    receive_reader: Option<Box<receive_memory::Reader>>,
+    ordinary_read: bool,
     /// The state of processing, either "active" or "closing".
     state: WebSocketState,
     /// Receive: an incomplete message being processed.
@@ -331,7 +340,11 @@ impl WebSocketContext {
     /// # Panics
     /// Panics if config is invalid e.g. `max_write_buffer_size <= write_buffer_size`.
     pub fn from_partially_read(part: Vec<u8>, role: Role, config: Option<WebSocketConfig>) -> Self {
-        Self::_new(role, FrameCodec::from_partially_read(part), config.unwrap_or_default())
+        let ordinary_read = !part.is_empty();
+        let mut context =
+            Self::_new(role, FrameCodec::from_partially_read(part), config.unwrap_or_default());
+        context.ordinary_read = ordinary_read;
+        context
     }
 
     fn _new(role: Role, mut frame: FrameCodec, config: WebSocketConfig) -> Self {
@@ -341,6 +354,8 @@ impl WebSocketContext {
         Self {
             role,
             frame,
+            receive_reader: None,
+            ordinary_read: false,
             state: WebSocketState::Active,
             incomplete: None,
             additional_send: None,
@@ -388,6 +403,53 @@ impl WebSocketContext {
     where
         Stream: Read + Write,
     {
+        if self.receive_reader.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "budgeted reads already started",
+            )
+            .into());
+        }
+        self.ordinary_read = true;
+        self.read_message(stream, None).map(|received| received.into_parts().0)
+    }
+
+    /// Read a message after admitting its payload allocations through the supplied budget.
+    ///
+    /// Use this method for all reads on the context, starting with a fresh context. The
+    /// reader may consume a header before returning `WouldBlock`, but leaves the data
+    /// payload with the transport until its memory is admitted. Control frames use their
+    /// protocol-bounded buffers. Keep the returned reservation while retaining the message.
+    pub fn read_with_budget(
+        &mut self,
+        stream: &mut (impl Read + Write),
+        budget: &mut dyn ReceiveBudget,
+    ) -> Result<ReceivedMessage> {
+        if self.ordinary_read {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ordinary reads already started",
+            )
+            .into());
+        }
+        self.receive_reader.get_or_insert_with(Box::default);
+        let message = self.read_message(stream, Some(budget));
+        if let Err(error) = &message {
+            if !matches!(error, Error::Io(io) if io.kind() == io::ErrorKind::WouldBlock) {
+                self.incomplete = None;
+                if let Some(reader) = &mut self.receive_reader {
+                    **reader = receive_memory::Reader::default();
+                }
+            }
+        }
+        message
+    }
+
+    fn read_message(
+        &mut self,
+        stream: &mut (impl Read + Write),
+        mut budget: Option<&mut dyn ReceiveBudget>,
+    ) -> Result<ReceivedMessage> {
         // Do not read from already closed connections.
         self.state.check_not_terminated()?;
 
@@ -409,8 +471,8 @@ impl WebSocketContext {
 
             // If we get here, either write blocks or we have nothing to write.
             // Thus if read blocks, just let it return WouldBlock.
-            if let Some(message) = self.read_message_frame(stream)? {
-                trace!("Received message {}", message);
+            if let Some(message) = self.read_message_frame(stream, &mut budget)? {
+                trace!("Received message {}", message.message);
                 return Ok(message);
             }
         }
@@ -541,15 +603,36 @@ impl WebSocketContext {
     }
 
     /// Try to decode one message frame. May return None.
-    fn read_message_frame<Stream>(&mut self, stream: &mut Stream) -> Result<Option<Message>>
-    where
-        Stream: Read + Write,
-    {
-        if let Some(mut frame) = self
-            .frame
-            .read_frame(stream, self.config.max_frame_size)
-            .check_connection_reset(self.state)?
+    fn read_message_frame(
+        &mut self,
+        stream: &mut (impl Read + Write),
+        budget: &mut Option<&mut dyn ReceiveBudget>,
+    ) -> Result<Option<ReceivedMessage>> {
+        let limit = self.config.max_message_size;
+        let incomplete = &self.incomplete;
+        let received = match (&mut self.receive_reader, budget.as_deref_mut()) {
+            (Some(reader), Some(budget)) => reader.frame(
+                stream,
+                self.config.max_frame_size.unwrap_or(usize::MAX).min(isize::MAX as usize),
+                budget,
+                |header, size| {
+                    let ceiling = limit.unwrap_or(usize::MAX).min(isize::MAX as usize);
+                    assembly_capacity(header, size, incomplete.as_ref(), Some(ceiling))
+                },
+            ),
+            _ => self.frame.read_frame(stream, self.config.max_frame_size).map(|frame| {
+                frame.map(|frame| ReceivedFrame {
+                    frame,
+                    assembly_capacity: 0,
+                    allocations: ReceiveAllocations::default(),
+                })
+            }),
+        };
+        if let Some(ReceivedFrame { mut frame, assembly_capacity, allocations }) =
+            received.check_connection_reset(self.state)?
         {
+            let ReceiveAllocations { frame: frame_allocation, message: assembly_allocation } =
+                allocations;
             if !self.state.can_read() {
                 return Err(Error::Protocol(ProtocolError::ReceivedAfterClosing));
             }
@@ -598,7 +681,10 @@ impl WebSocketContext {
                         _ if frame.payload().len() > 125 => {
                             Err(Error::Protocol(ProtocolError::ControlFrameTooBig))
                         }
-                        OpCtl::Close => Ok(self.do_close(frame.into_close()?).map(Message::Close)),
+                        OpCtl::Close => Ok(self
+                            .do_close(frame.into_close()?)
+                            .map(Message::Close)
+                            .map(ReceivedMessage::unaccounted)),
                         OpCtl::Reserved(i) => {
                             Err(Error::Protocol(ProtocolError::UnknownControlFrameType(i)))
                         }
@@ -608,9 +694,11 @@ impl WebSocketContext {
                             if self.state.is_active() {
                                 self.set_additional(Frame::pong(data.clone()));
                             }
-                            Ok(Some(Message::Ping(data)))
+                            Ok(Some(ReceivedMessage::unaccounted(Message::Ping(data))))
                         }
-                        OpCtl::Pong => Ok(Some(Message::Pong(frame.into_data()))),
+                        OpCtl::Pong => {
+                            Ok(Some(ReceivedMessage::unaccounted(Message::Pong(frame.into_data()))))
+                        }
                     }
                 }
 
@@ -619,6 +707,7 @@ impl WebSocketContext {
                     match data {
                         OpData::Continue => {
                             if let Some(ref mut msg) = self.incomplete {
+                                msg.reserve_to(assembly_capacity, assembly_allocation);
                                 msg.extend(frame.into_data(), self.config.max_message_size)?;
                             } else {
                                 return Err(Error::Protocol(
@@ -635,6 +724,19 @@ impl WebSocketContext {
                             Err(Error::Protocol(ProtocolError::ExpectedFragment(c)))
                         }
                         OpData::Text | OpData::Binary => {
+                            if fin && self.receive_reader.is_some() {
+                                let message = match data {
+                                    OpData::Text => Message::Text(
+                                        String::from_utf8(frame.into_data())
+                                            .map_err(|_| Error::Utf8)?,
+                                    ),
+                                    _ => Message::Binary(frame.into_data()),
+                                };
+                                return Ok(Some(ReceivedMessage {
+                                    message,
+                                    allocation: frame_allocation,
+                                }));
+                            }
                             let msg = {
                                 let message_type = match data {
                                     OpData::Text => IncompleteMessageType::Text,
@@ -642,6 +744,7 @@ impl WebSocketContext {
                                     _ => panic!("Bug: message is not text nor binary"),
                                 };
                                 let mut m = IncompleteMessage::new(message_type);
+                                m.reserve_to(assembly_capacity, assembly_allocation);
                                 m.extend(frame.into_data(), self.config.max_message_size)?;
                                 m
                             };
@@ -734,6 +837,22 @@ impl WebSocketContext {
         if empty_or_pong {
             self.additional_send.replace(add);
         }
+    }
+}
+
+fn assembly_capacity(
+    header: &FrameHeader,
+    size: usize,
+    incomplete: Option<&IncompleteMessage>,
+    limit: Option<usize>,
+) -> Result<usize> {
+    match (header.opcode, incomplete) {
+        (OpCode::Data(OpData::Continue), Some(message)) => message.needed_capacity(size, limit),
+        (OpCode::Data(OpData::Text | OpData::Binary), None) => {
+            checked_message_size(0, size, limit)?;
+            Ok(if header.is_final { 0 } else { size })
+        }
+        _ => Ok(0),
     }
 }
 

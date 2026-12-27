@@ -5,7 +5,10 @@ use std::{
     str,
 };
 
-use super::frame::{CloseFrame, Frame};
+use super::{
+    frame::{CloseFrame, Frame},
+    receive_memory::{ReceiveAllocation, ReceivedMessage},
+};
 use crate::error::{CapacityError, Error, Result};
 
 mod string_collect {
@@ -28,6 +31,14 @@ mod string_collect {
             self.data
                 .len()
                 .saturating_add(self.incomplete.map(|i| i.buffer_len as usize).unwrap_or(0))
+        }
+
+        pub fn capacity(&self) -> usize {
+            self.data.capacity()
+        }
+
+        pub fn reserve_to(&mut self, capacity: usize) {
+            self.data.reserve_exact(capacity - self.data.len());
         }
 
         pub fn extend<T: AsRef<[u8]>>(&mut self, tail: T) -> Result<()> {
@@ -84,6 +95,7 @@ use self::string_collect::StringCollector;
 #[derive(Debug)]
 pub struct IncompleteMessage {
     collector: IncompleteMessageCollector,
+    allocation: Option<ReceiveAllocation>,
 }
 
 #[derive(Debug)]
@@ -102,6 +114,7 @@ impl IncompleteMessage {
                     IncompleteMessageCollector::Text(StringCollector::new())
                 }
             },
+            allocation: None,
         }
     }
 
@@ -113,20 +126,35 @@ impl IncompleteMessage {
         }
     }
 
+    pub(super) fn needed_capacity(&self, additional: usize, limit: Option<usize>) -> Result<usize> {
+        let needed = checked_message_size(self.len(), additional, limit)?;
+        let capacity = match &self.collector {
+            IncompleteMessageCollector::Text(text) => text.capacity(),
+            IncompleteMessageCollector::Binary(bytes) => bytes.capacity(),
+        };
+        if needed <= capacity {
+            return Ok(0);
+        }
+        // Keep growth amortized and avoid allocating above the configured message limit.
+        Ok(needed.max(capacity.saturating_mul(2)).min(limit.unwrap_or(usize::MAX)))
+    }
+
+    pub(super) fn reserve_to(&mut self, capacity: usize, allocation: Option<ReceiveAllocation>) {
+        if capacity == 0 {
+            return;
+        }
+        match &mut self.collector {
+            IncompleteMessageCollector::Text(text) => text.reserve_to(capacity),
+            IncompleteMessageCollector::Binary(bytes) => {
+                bytes.reserve_exact(capacity - bytes.len());
+            }
+        }
+        self.allocation = allocation;
+    }
+
     /// Add more data to an existing message.
     pub fn extend<T: AsRef<[u8]>>(&mut self, tail: T, size_limit: Option<usize>) -> Result<()> {
-        // Always have a max size. This ensures an error in case of concatenating two buffers
-        // of more than `usize::max_value()` bytes in total.
-        let max_size = size_limit.unwrap_or_else(usize::max_value);
-        let my_size = self.len();
-        let portion_size = tail.as_ref().len();
-        // Be careful about integer overflows here.
-        if my_size > max_size || portion_size > max_size - my_size {
-            return Err(Error::Capacity(CapacityError::MessageTooLong {
-                size: my_size + portion_size,
-                max_size,
-            }));
-        }
+        checked_message_size(self.len(), tail.as_ref().len(), size_limit)?;
 
         match self.collector {
             IncompleteMessageCollector::Binary(ref mut v) => {
@@ -138,13 +166,25 @@ impl IncompleteMessage {
     }
 
     /// Convert an incomplete message into a complete one.
-    pub fn complete(self) -> Result<Message> {
-        match self.collector {
-            IncompleteMessageCollector::Binary(v) => Ok(Message::Binary(v)),
-            IncompleteMessageCollector::Text(t) => {
-                let text = t.into_string()?;
-                Ok(Message::Text(text))
-            }
+    pub(super) fn complete(self) -> Result<ReceivedMessage> {
+        let message = match self.collector {
+            IncompleteMessageCollector::Binary(v) => Message::Binary(v),
+            IncompleteMessageCollector::Text(t) => Message::Text(t.into_string()?),
+        };
+        Ok(ReceivedMessage { message, allocation: self.allocation })
+    }
+}
+
+pub(super) fn checked_message_size(
+    current: usize,
+    additional: usize,
+    limit: Option<usize>,
+) -> Result<usize> {
+    let max_size = limit.unwrap_or(usize::MAX);
+    match current.checked_add(additional) {
+        Some(size) if size <= max_size => Ok(size),
+        size => {
+            Err(CapacityError::MessageTooLong { size: size.unwrap_or(usize::MAX), max_size }.into())
         }
     }
 }
