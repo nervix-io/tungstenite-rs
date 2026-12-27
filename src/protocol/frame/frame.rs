@@ -70,6 +70,14 @@ impl Default for FrameHeader {
 }
 
 impl FrameHeader {
+    pub(crate) const MAX_SIZE: usize = 14;
+
+    pub(crate) fn input_size(second_byte: u8) -> usize {
+        let length_bytes = LengthFormat::for_byte(second_byte & 0x7f).extra_bytes();
+        let mask_bytes = if second_byte & 0x80 != 0 { 4 } else { 0 };
+        2 + length_bytes + mask_bytes
+    }
+
     /// Parse a header from an input stream.
     /// Returns `None` if insufficient data and does not consume anything in this case.
     /// Payload size is returned along with the header.
